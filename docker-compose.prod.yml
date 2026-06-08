@@ -1,0 +1,121 @@
+services:
+  # =========================================
+  # Backend Service (Production)
+  # =========================================
+  backend:
+    build:
+      context: ./backend
+    container_name: srtt-backend
+
+    # Host 網路模式：必須，否則拿不到真實 Client IP
+    network_mode: "host"
+
+    # 權限設定 (DNS port 53 + Packet Sniffer 需要)
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - NET_BIND_SERVICE
+    # 移除所有其他預設 capabilities
+    cap_drop:
+      - ALL
+
+    # 安全強化：唯讀根檔案系統
+    read_only: true
+    # 提供必要的可寫暫存目錄
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+
+    # 記憶體限制：防止 OOM 吃光宿主機
+    mem_limit: 1g
+    memswap_limit: 1g
+
+    # 不允許提權
+    security_opt:
+      - no-new-privileges:true
+
+    # Log rotation：避免 docker container log 無上限成長吃爆磁碟
+    # 預設 json-file driver 不會 rotate，DNS proxy 高頻 log 幾天就能塞滿 boot disk
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    volumes:
+      - ./backend/data/GeoLite2-ASN.mmdb:/home/dns-proxy/data/GeoLite2-ASN.mmdb:ro
+      - ./backend/data/GeoLite2-City.mmdb:/home/dns-proxy/data/GeoLite2-City.mmdb:ro
+      - ./backend/data/app.json:/home/dns-proxy/data/app.json:ro
+      # 主機節點位置設定：不同節點掛載不同的 host-location.json（TW / JP …）
+      - ./backend/data/host-location.json:/home/dns-proxy/data/host-location.json:ro
+
+    environment:
+      # Log level：prod 預設 warn，降低 log 量；除錯時可改 info 或 debug
+      - LOG_LEVEL=${LOG_LEVEL:-warn}
+      # 境內國家：留空時由 data/host-location.json 的 country 決定（建議做法）；
+      # 仍可用環境變數覆寫，例如 LOCAL_COUNTRY=JP。
+      - LOCAL_COUNTRY=${LOCAL_COUNTRY:-}
+      - HOST_LOCATION_PATH=data/host-location.json
+      - NETWORK_INTERFACE=ens4 # GCP 預設網卡
+      - ASN_DB_PATH=data/GeoLite2-ASN.mmdb
+      - GEOIP_DB_PATH=data/GeoLite2-City.mmdb
+      - RULES_PATH=data/app.json
+      - TRUSTED_PROXIES=127.0.0.1 # Nginx 與後端同機，只信任 localhost
+      - DNS_PUBLIC_IP=${DNS_PUBLIC_IP:-} # VM 公網 IP，供前端顯示 DNS 設定指引
+      # ----- GeoIP 來源設定（預設 MaxMind 為主，RIPE IPmap 保留為可切換來源）-----
+      # 切到 RIPE：GEOIP_PROVIDER=ripe；主來源失敗會自動 fallback 到另一邊
+      # 詳見 doc/ripe-ipmap-integration.md
+      - GEOIP_PROVIDER=${GEOIP_PROVIDER:-maxmind}
+      - RIPE_IPMAP_ENABLED=${RIPE_IPMAP_ENABLED:-true}
+      - RIPE_IPMAP_BASE_URL=${RIPE_IPMAP_BASE_URL:-https://ipmap-api.ripe.net}
+      - RIPE_IPMAP_TIMEOUT_MS=${RIPE_IPMAP_TIMEOUT_MS:-800}
+      - RIPE_IPMAP_CACHE_TTL_OK=${RIPE_IPMAP_CACHE_TTL_OK:-24h}
+      - RIPE_IPMAP_CACHE_TTL_MISS=${RIPE_IPMAP_CACHE_TTL_MISS:-1m}
+      - RIPE_IPMAP_USER_AGENT=${RIPE_IPMAP_USER_AGENT:-srtt-dns-analyzer/1.0}
+      - MAXMIND_LOCATION_ENABLED=${MAXMIND_LOCATION_ENABLED:-true}
+      - MAXMIND_ASN_ENABLED=${MAXMIND_ASN_ENABLED:-true}
+      - TRACEROUTE_LOG_PATH=/tmp/traceroute.log
+    restart: unless-stopped
+
+  # =========================================
+  # Frontend Service (Nginx)
+  # =========================================
+  frontend:
+    build:
+      context: ./frontend
+    container_name: srtt-frontend
+
+    network_mode: "host"
+    # 安全強化：唯讀根檔案系統
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=32m
+      - /var/cache/nginx:noexec,nosuid,size=64m
+      - /var/run:noexec,nosuid,size=1m
+      - /var/log/nginx:size=10m
+      - /etc/nginx/conf.d:size=1m
+    # 記憶體限制
+    mem_limit: 1g
+    memswap_limit: 1g
+
+    # 不允許提權
+    security_opt:
+      - no-new-privileges:true
+
+    # Log rotation（與 backend 一致；nginx access log 也走 docker stdout）
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    depends_on:
+      - backend
+
+    environment:
+      - NGINX_PORT=80
+      - NGINX_HOST=_
+      - BACKEND_ADDR=127.0.0.1:8080
+
+    volumes:
+      - /etc/letsencrypt:/etc/letsencrypt:ro
+    restart: unless-stopped
